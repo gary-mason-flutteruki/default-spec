@@ -814,6 +814,19 @@ class FormatToolBar(QToolBar):
 
 
 # ---------------------------------------------------------------------------
+# Ollama availability check
+# ---------------------------------------------------------------------------
+
+def _check_ollama() -> bool:
+    """Return True if a local Ollama instance is reachable."""
+    try:
+        urllib.request.urlopen("http://localhost:11434/api/tags", timeout=2)
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
 # Main window
 # ---------------------------------------------------------------------------
 
@@ -822,9 +835,12 @@ class SpecBuilder(QMainWindow):
         super().__init__()
         self.current_file: str | None = None
         self.modified = False
+        self._ollama_available = _check_ollama()
         self._setup_ui()
         self._setup_menu()
         self._load_template()
+        if not self._ollama_available:
+            self._disable_ai_features()
 
     # ------------------------------------------------------------------
     # UI construction
@@ -920,7 +936,8 @@ class SpecBuilder(QMainWindow):
         btn_row.addWidget(load_btn)
         btn_row.addWidget(self.clear_hl_btn)
         btn_row.addStretch()
-        btn_row.addWidget(QLabel("Model:"))
+        self._model_label = QLabel("Model:")
+        btn_row.addWidget(self._model_label)
         btn_row.addWidget(self.model_combo)
         btn_row.addWidget(self.assist_btn)
         btn_row.addWidget(self.improve_btn)
@@ -976,6 +993,29 @@ class SpecBuilder(QMainWindow):
         idx = self.model_combo.findText(DEFAULT_MODEL)
         if idx >= 0:
             self.model_combo.setCurrentIndex(idx)
+
+    # ------------------------------------------------------------------
+    # Ollama feature gating
+    # ------------------------------------------------------------------
+
+    def _disable_ai_features(self):
+        """Hide AI buttons and inform the user that Ollama is not running."""
+        for widget in (self.assist_btn, self.improve_btn,
+                       self.model_combo, self._model_label):
+            widget.setVisible(False)
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle("AI features unavailable")
+        msg.setIcon(QMessageBox.Icon.Warning)
+        msg.setText("<b>Ollama is not running.</b>")
+        msg.setInformativeText(
+            "The <b>Assist</b> and <b>Improve</b> features require a local "
+            "Ollama installation.<br><br>"
+            "Install Ollama from <a href='https://ollama.com'>ollama.com</a>, "
+            "start it with <code>ollama serve</code>, then relaunch SpecBuilder."
+        )
+        msg.setStandardButtons(QMessageBox.StandardButton.Ok)
+        msg.exec()
 
     # ------------------------------------------------------------------
     # Template toggle
