@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QAction, QColor, QFont, QKeySequence, QTextBlockFormat, QTextCharFormat,
     QTextCursor, QTextListFormat,
@@ -19,7 +19,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMessageBox, QPushButton, QSizePolicy, QStatusBar,
+    QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QStatusBar,
     QTextEdit, QToolBar, QVBoxLayout, QWidget,
 )
 
@@ -27,6 +27,12 @@ TEMPLATE_PATH       = Path(__file__).parent.parent / "project-spec-template.md"
 SKILL_TEMPLATE_PATH = Path(__file__).parent.parent / "skill-spec-template.md"
 OLLAMA_URL    = "http://localhost:11434/api/chat"
 DEFAULT_MODEL = "gemma4:e2b"
+
+WHISPER_MODEL_SIZE = "tiny"   # tiny | base | small | medium | large
+WHISPER_LANGUAGE   = "en"     # set to None to auto-detect language (slower)
+
+# Cached faster-whisper model — loaded once, reused across calls
+_whisper_model_cache: dict = {}
 
 IMPROVE_SYSTEM_PROMPT = """\
 You are an expert software engineering assistant that specialises in writing \
@@ -168,6 +174,126 @@ class OllamaStreamWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
+# Voice recording worker — captures mic audio until stop() is called
+# ---------------------------------------------------------------------------
+
+class VoiceRecorderWorker(QThread):
+    """Records audio from the default microphone until stop() is called."""
+
+    recording_started = pyqtSignal()
+    finished = pyqtSignal(object)   # numpy float32 array at 16 kHz
+    errored  = pyqtSignal(str)
+
+    SAMPLE_RATE = 16_000
+    CHUNK_SIZE  = 1_024
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._stop_flag = False
+
+    def stop(self):
+        self._stop_flag = True
+
+    def run(self):
+        try:
+            import numpy as np
+            import sounddevice as sd
+        except ImportError as exc:
+            self.errored.emit(
+                f"Missing dependency: {exc}\n\n"
+                "Install with:\n  pip install sounddevice numpy"
+            )
+            return
+
+        chunks = []
+        try:
+            with sd.InputStream(
+                samplerate=self.SAMPLE_RATE,
+                channels=1,
+                dtype="float32",
+            ) as stream:
+                self.recording_started.emit()
+                while not self._stop_flag:
+                    data, _ = stream.read(self.CHUNK_SIZE)
+                    chunks.append(data.copy())
+        except Exception as exc:
+            self.errored.emit(f"Recording error: {exc}")
+            return
+
+        if chunks:
+            audio = np.concatenate(chunks, axis=0).flatten()
+            self.finished.emit(audio)
+        else:
+            self.errored.emit("No audio was captured.")
+
+
+# ---------------------------------------------------------------------------
+# Whisper transcription worker — converts audio to text locally
+# ---------------------------------------------------------------------------
+
+class WhisperWorker(QThread):
+    """Transcribes a numpy audio array using a local faster-whisper model."""
+
+    finished = pyqtSignal(str)
+    errored  = pyqtSignal(str)
+
+    def __init__(self, audio, model_size: str = WHISPER_MODEL_SIZE, parent=None):
+        super().__init__(parent)
+        self._audio      = audio
+        self._model_size = model_size
+
+    def run(self):
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError as exc:
+            self.errored.emit(
+                f"Missing dependency: {exc}\n\n"
+                "Install with:\n  pip install faster-whisper"
+            )
+            return
+
+        try:
+            if self._model_size not in _whisper_model_cache:
+                _whisper_model_cache[self._model_size] = WhisperModel(
+                    self._model_size, device="cpu", compute_type="int8"
+                )
+            model = _whisper_model_cache[self._model_size]
+            segments, _ = model.transcribe(
+                self._audio,
+                beam_size=1,           # greedy — 3-5x faster, negligible quality loss
+                language=WHISPER_LANGUAGE,
+                vad_filter=True,       # skip silent sections
+                vad_parameters={"min_silence_duration_ms": 300},
+            )
+            text = " ".join(seg.text for seg in segments).strip()
+            self.finished.emit(text)
+        except Exception as exc:
+            self.errored.emit(f"Transcription error: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Whisper pre-warm worker — loads the model into cache at dialog open time
+# ---------------------------------------------------------------------------
+
+class PrewarmWhisperWorker(QThread):
+    """Silently loads the Whisper model into the cache at dialog open time so
+    the first Voice click doesn't block.  Errors are swallowed."""
+
+    done = pyqtSignal(bool)   # True = loaded OK, False = failed
+
+    def run(self):
+        try:
+            from faster_whisper import WhisperModel
+            if WHISPER_MODEL_SIZE not in _whisper_model_cache:
+                _whisper_model_cache[WHISPER_MODEL_SIZE] = WhisperModel(
+                    WHISPER_MODEL_SIZE, device="cpu", compute_type="int8"
+                )
+            self.done.emit(True)
+        except Exception:
+            self.done.emit(False)
+
+
+# ---------------------------------------------------------------------------
 # ImproveWorker — thin wrapper around OllamaStreamWorker for the improve flow
 # ---------------------------------------------------------------------------
 
@@ -229,6 +355,17 @@ class ImproveDialog(QDialog):
         hdr.setStyleSheet("color: #666; font-size: 11px;")
         root.addWidget(hdr)
         self._hdr = hdr
+
+        # Indeterminate progress bar — visible while streaming
+        self._progress = QProgressBar()
+        self._progress.setRange(0, 0)       # indeterminate / marquee
+        self._progress.setFixedHeight(4)
+        self._progress.setTextVisible(False)
+        self._progress.setStyleSheet(
+            "QProgressBar { border: none; background: #2a2a3e; }"
+            "QProgressBar::chunk { background: #89b4fa; }"
+        )
+        root.addWidget(self._progress)
 
         # Terminal output area
         self.terminal = QTextEdit()
@@ -310,6 +447,12 @@ class ImproveDialog(QDialog):
 
     def _on_finished(self, full_text: str):
         self._result = full_text
+        self._progress.setRange(0, 1)   # stop indeterminate animation
+        self._progress.setValue(1)
+        self._progress.setStyleSheet(
+            "QProgressBar { border: none; background: #2a2a3e; }"
+            "QProgressBar::chunk { background: #a6e3a1; }"
+        )
         self._append_system("\n" + "─" * 60 + "\n", color="#45475a")
         self._append_system("✓ Done.\n", color="#a6e3a1")
         self._hdr.setText(
@@ -321,6 +464,12 @@ class ImproveDialog(QDialog):
         self.discard_btn.setEnabled(True)
 
     def _on_error(self, message: str):
+        self._progress.setRange(0, 1)
+        self._progress.setValue(0)
+        self._progress.setStyleSheet(
+            "QProgressBar { border: none; background: #2a2a3e; }"
+            "QProgressBar::chunk { background: #f38ba8; }"
+        )
         self._append_system(f"\n✗ Error: {message}\n", color="#f38ba8")
         self._hdr.setText(
             f"<b>Model:</b> {self.worker.model} &nbsp;·&nbsp; "
@@ -333,6 +482,8 @@ class ImproveDialog(QDialog):
 
     def _do_cancel(self):
         self.worker.cancel()
+        self._progress.setRange(0, 1)
+        self._progress.setValue(0)
         self._append_system("\n⛔ Cancelled by user.\n", color="#fab387")
         self.cancel_btn.setEnabled(False)
         self.discard_btn.setEnabled(True)
@@ -400,11 +551,30 @@ class AssistantDialog(QDialog):
         self._proposed_spec  = ""
         self._streaming      = False
 
+        # Voice input state
+        self._recorder: VoiceRecorderWorker | None = None
+        self._transcriber: WhisperWorker | None = None
+        self._recording = False
+
+        # Spinner animation for status label
+        self._spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        self._spinner_idx    = 0
+        self._spinner_base   = ""
+        self._spinner_timer  = QTimer(self)
+        self._spinner_timer.setInterval(80)
+        self._spinner_timer.timeout.connect(self._tick_spinner)
+
         self.setWindowTitle(f"💬 SpecBuilder Assistant — {template_type} Spec")
         self.setMinimumSize(820, 620)
         self.setModal(True)
         self._build_ui()
         self._start_conversation()
+
+        # Pre-load Whisper in background so first Voice click has no wait
+        self._prewarm = PrewarmWhisperWorker(parent=self)
+        self._prewarm.done.connect(self._on_prewarm_done)
+        self._prewarm.start()
+        self._set_busy("Loading voice model…")
 
     # ------------------------------------------------------------------ UI --
 
@@ -427,6 +597,17 @@ class AssistantDialog(QDialog):
         self._status_lbl.setStyleSheet("color:rgba(255,255,255,0.75); font-size:11px;")
         hdr_layout.addWidget(self._status_lbl)
         root.addWidget(hdr_bar)
+
+        # ── activity progress bar (indeterminate while any task is running) ──
+        self._progress = QProgressBar()
+        self._progress.setRange(0, 0)       # indeterminate
+        self._progress.setFixedHeight(3)
+        self._progress.setTextVisible(False)
+        self._progress.setStyleSheet(
+            "QProgressBar { border: none; background: #e8e8e8; }"
+            "QProgressBar::chunk { background: #1a7f5a; }"
+        )
+        root.addWidget(self._progress)
 
         # ── chat display ─────────────────────────────────────────────────────
         self._chat = QTextEdit()
@@ -484,6 +665,21 @@ class AssistantDialog(QDialog):
         )
         self._send_btn.clicked.connect(self._send_user_message)
 
+        self._mic_btn = QPushButton("🎤  Voice")
+        self._mic_btn.setFixedWidth(160)
+        self._mic_btn.setFixedHeight(30)
+        self._mic_btn.setToolTip(
+            "Click to start recording — click again to stop and transcribe.\n"
+            "Uses a local Whisper model (no internet required)."
+        )
+        self._mic_btn.setStyleSheet(
+            "QPushButton { background:#6c3483; color:white; font-weight:bold; "
+            "border-radius:4px; }"
+            "QPushButton:hover { background:#884ea0; }"
+            "QPushButton:disabled { background:#aaa; color:#ddd; }"
+        )
+        self._mic_btn.clicked.connect(self._toggle_voice)
+
         self._transfer_btn = QPushButton("📋  Transfer to Editor")
         self._transfer_btn.setFixedWidth(160)
         self._transfer_btn.setFixedHeight(30)
@@ -501,6 +697,7 @@ class AssistantDialog(QDialog):
         self._transfer_btn.clicked.connect(self._transfer_to_editor)
 
         btn_col.addWidget(self._send_btn)
+        btn_col.addWidget(self._mic_btn)
         btn_col.addWidget(self._transfer_btn)
         input_layout.addLayout(btn_col)
 
@@ -508,8 +705,45 @@ class AssistantDialog(QDialog):
 
     # ---------------------------------------------------------------- chat helpers --
 
+    def _tick_spinner(self):
+        frame = self._spinner_frames[self._spinner_idx % len(self._spinner_frames)]
+        self._spinner_idx += 1
+        self._status_lbl.setText(f"{frame}  {self._spinner_base}")
+
+    def _set_busy(self, message: str):
+        """Show indeterminate progress bar and animated spinner with message."""
+        self._spinner_base = message
+        self._spinner_idx  = 0
+        self._progress.setRange(0, 0)   # indeterminate
+        self._progress.setStyleSheet(
+            "QProgressBar { border: none; background: #e8e8e8; }"
+            "QProgressBar::chunk { background: #1a7f5a; }"
+        )
+        if not self._spinner_timer.isActive():
+            self._spinner_timer.start()
+
+    def _set_idle(self, message: str = "waiting for you…"):
+        """Stop the spinner and show a static status message."""
+        self._spinner_timer.stop()
+        self._progress.setRange(0, 1)
+        self._progress.setValue(1)
+        self._progress.setStyleSheet(
+            "QProgressBar { border: none; background: #e8e8e8; }"
+            "QProgressBar::chunk { background: #e8e8e8; }"
+        )
+        self._status_lbl.setText(message)
+
     def _set_status(self, text: str):
+        """Compatibility shim — just updates the label without touching the spinner."""
         self._status_lbl.setText(text)
+
+    def _on_prewarm_done(self, ok: bool):
+        # Only clear the prewarm message if no other task is running
+        if not self._streaming and not self._recording:
+            if ok:
+                self._set_idle("voice model ready · waiting for you…")
+            else:
+                self._set_idle("waiting for you…")
 
     def _insert_separator(self):
         cursor = self._chat.textCursor()
@@ -584,7 +818,7 @@ class AssistantDialog(QDialog):
 
     def _start_conversation(self):
         """Trigger the first AI greeting without any user input."""
-        self._set_status("connecting…")
+        self._set_busy("connecting to Ollama…")
         self._set_input_enabled(False)
         self._begin_ai_bubble()
         self._fire_worker([self._build_system_message()])
@@ -609,12 +843,15 @@ class AssistantDialog(QDialog):
         self._worker.finished.connect(self._on_response_done)
         self._worker.errored.connect(self._on_error)
         self._worker.start()
-        self._set_status("typing…")
+        self._set_busy("assistant is thinking…")
 
     # ---------------------------------------------------------------- worker slots --
 
     def _on_token(self, token: str):
         self._stream_buffer += token
+        # Switch spinner message from "thinking" to "receiving" on first token
+        if len(self._stream_buffer) == len(token):
+            self._set_busy("receiving response…")
         # Hide <SPEC> tags from the visible chat — stream everything else
         visible = token
         if "<SPEC>" in visible:
@@ -644,16 +881,16 @@ class AssistantDialog(QDialog):
             self._proposed_spec = spec
             self._spec_banner.setVisible(True)
             self._insert_meta('── Spec ready · use "Transfer to Editor" or the banner button above ──')
-            self._set_status("spec ready ✓")
+            self._set_idle("spec ready ✓")
         else:
-            self._set_status("waiting for you…")
+            self._set_idle("waiting for you…")
             self._set_input_enabled(True)
             self._input.setFocus()
 
     def _on_error(self, message: str):
         self._streaming = False
         self._insert_meta(f"⚠ Error: {message}")
-        self._set_status("error")
+        self._set_idle("error — check Ollama is running")
         self._set_input_enabled(True)
 
     # ---------------------------------------------------------------- actions --
@@ -694,11 +931,88 @@ class AssistantDialog(QDialog):
     def _set_input_enabled(self, enabled: bool):
         self._input.setEnabled(enabled)
         self._send_btn.setEnabled(enabled)
+        # Mic button disabled while AI is streaming; voice state managed separately
+        if not self._recording:
+            self._mic_btn.setEnabled(enabled)
         # Transfer stays enabled once unlocked regardless of typing state
 
+    # ---------------------------------------------------------------- voice --
+
+    def _toggle_voice(self):
+        if not self._recording:
+            self._start_recording()
+        else:
+            self._stop_recording()
+
+    def _start_recording(self):
+        self._recorder = VoiceRecorderWorker(parent=self)
+        self._recorder.recording_started.connect(self._on_recording_started)
+        self._recorder.finished.connect(self._on_recording_done)
+        self._recorder.errored.connect(self._on_voice_error)
+        self._recorder.start()
+        self._recording = True
+        self._mic_btn.setText("🔴  Stop")
+        self._mic_btn.setStyleSheet(
+            "QPushButton { background:#c0392b; color:white; font-weight:bold; "
+            "border-radius:4px; }"
+            "QPushButton:hover { background:#e74c3c; }"
+        )
+        self._set_busy("starting microphone…")
+
+    def _on_recording_started(self):
+        self._set_busy("🎙  Recording — click Stop when done")
+
+    def _stop_recording(self):
+        if self._recorder:
+            self._recorder.stop()
+        self._recording = False
+        self._mic_btn.setText("⏳  Transcribing…")
+        self._mic_btn.setEnabled(False)
+        self._set_busy("transcribing speech…")
+
+    def _on_recording_done(self, audio):
+        self._transcriber = WhisperWorker(audio, parent=self)
+        self._transcriber.finished.connect(self._on_transcription_done)
+        self._transcriber.errored.connect(self._on_voice_error)
+        self._transcriber.start()
+
+    def _on_transcription_done(self, text: str):
+        if text:
+            current = self._input.toPlainText()
+            separator = " " if current and not current.endswith(" ") else ""
+            self._input.setPlainText(current + separator + text)
+            cursor = self._input.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            self._input.setTextCursor(cursor)
+            self._insert_meta(f'🎤  Voice input transcribed: "{text}"')
+        self._reset_mic_btn()
+        self._set_idle("✓ transcribed — edit or send")
+
+    def _on_voice_error(self, message: str):
+        from PyQt6.QtWidgets import QMessageBox as _MB
+        _MB.warning(self, "Voice input error", message)
+        self._reset_mic_btn()
+        self._set_idle("voice error")
+
+    def _reset_mic_btn(self):
+        self._recording = False
+        self._mic_btn.setText("🎤  Voice")
+        self._mic_btn.setStyleSheet(
+            "QPushButton { background:#6c3483; color:white; font-weight:bold; "
+            "border-radius:4px; }"
+            "QPushButton:hover { background:#884ea0; }"
+            "QPushButton:disabled { background:#aaa; color:#ddd; }"
+        )
+        self._mic_btn.setEnabled(not self._streaming)
+
     def closeEvent(self, event):
+        self._spinner_timer.stop()
         if self._worker:
             self._worker.cancel()
+        if self._recorder:
+            self._recorder.stop()
+        if self._transcriber:
+            self._transcriber.wait(500)
         event.accept()
 
 
@@ -1242,6 +1556,7 @@ class SpecBuilder(QMainWindow):
 
         self.improve_btn.setEnabled(False)
         self.improve_btn.setText("⏳  Improving…")
+        self.status.showMessage(f"✨  Sending spec to {model} for improvement…")
 
         self._worker.start()
         self._dialog.exec()   # blocks until dialog is closed
