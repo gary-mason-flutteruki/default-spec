@@ -23,8 +23,9 @@ from PyQt6.QtWidgets import (
     QTextEdit, QToolBar, QVBoxLayout, QWidget,
 )
 
-TEMPLATE_PATH       = Path(__file__).parent.parent / "project-spec-template.md"
-SKILL_TEMPLATE_PATH = Path(__file__).parent.parent / "skill-spec-template.md"
+TEMPLATE_PATH          = Path(__file__).parent.parent / "project-spec-template.md"
+SKILL_TEMPLATE_PATH    = Path(__file__).parent.parent / "skill-spec-template.md"
+AGENT_CONTEXT_PATH     = Path(__file__).parent.parent / "spec-agent-context.md"
 OLLAMA_URL    = "http://localhost:11434/api/chat"
 DEFAULT_MODEL = "gemma4:e2b"
 
@@ -809,19 +810,33 @@ class AssistantDialog(QDialog):
 
     # ---------------------------------------------------------------- conversation --
 
-    def _build_system_message(self) -> dict:
-        content = ASSISTANT_SYSTEM_PROMPT.format(
-            template_type=self._template_type,
-            template_text=self._template_text,
-        )
-        return {"role": "system", "content": content}
+    def _build_system_messages(self) -> list[dict]:
+        """
+        Return the ordered list of system messages to prepend to every request:
+          1. spec-agent-context.md  — architectural persona & output schema
+          2. ASSISTANT_SYSTEM_PROMPT — template-specific conversation rules
+        """
+        messages = []
+        if AGENT_CONTEXT_PATH.exists():
+            messages.append({
+                "role": "system",
+                "content": AGENT_CONTEXT_PATH.read_text(encoding="utf-8"),
+            })
+        messages.append({
+            "role": "system",
+            "content": ASSISTANT_SYSTEM_PROMPT.format(
+                template_type=self._template_type,
+                template_text=self._template_text,
+            ),
+        })
+        return messages
 
     def _start_conversation(self):
         """Trigger the first AI greeting without any user input."""
         self._set_busy("connecting to Ollama…")
         self._set_input_enabled(False)
         self._begin_ai_bubble()
-        self._fire_worker([self._build_system_message()])
+        self._fire_worker(self._build_system_messages())
 
     def _send_user_message(self):
         text = self._input.toPlainText().strip()
@@ -832,7 +847,7 @@ class AssistantDialog(QDialog):
         self._history.append({"role": "user", "content": text})
         self._set_input_enabled(False)
         self._begin_ai_bubble()
-        messages = [self._build_system_message()] + self._history
+        messages = self._build_system_messages() + self._history
         self._fire_worker(messages)
 
     def _fire_worker(self, messages: list):
