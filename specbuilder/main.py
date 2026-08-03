@@ -17,14 +17,15 @@ from PyQt6.QtGui import (
     QTextCursor, QTextListFormat,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
+    QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QStatusBar,
     QTextEdit, QToolBar, QVBoxLayout, QWidget,
 )
 
 TEMPLATE_PATH          = Path(__file__).parent.parent / "project-spec-template.md"
 SKILL_TEMPLATE_PATH    = Path(__file__).parent.parent / "skill-spec-template.md"
+POLICY_TEMPLATE_PATH   = Path(__file__).parent.parent / "policy-spec-template.md"
 AGENT_CONTEXT_PATH     = Path(__file__).parent.parent / "spec-agent-context.md"
 OLLAMA_URL    = "http://localhost:11434/api/chat"
 DEFAULT_MODEL = "gemma4:e2b"
@@ -109,6 +110,166 @@ TEMPLATE TYPE: {template_type}
 BASE TEMPLATE TO FILL IN:
 {template_text}
 """
+
+POLICY_ASSISTANT_SYSTEM_PROMPT = """\
+You are SpecBuilder Policy Assistant — an expert at creating precise compliance \
+implementation specifications from policy documents.
+
+Your job is to help the user create a compliance implementation spec for [Policy Name] \
+through structured conversation.
+
+CONTEXT: The user has uploaded a policy or standards document. Your task is to:
+1. Understand the key requirements and pillars in the policy
+2. Help map those policy requirements to testable system requirements
+3. Plan realistic implementation phases
+4. Identify risks and compliance monitoring strategies
+
+CONVERSATION RULES:
+1. Open by greeting the user and briefly summarizing what policy document they uploaded.
+2. Ask ONE focused question per turn to understand:
+   - Which systems/teams need to be compliant
+   - Current compliance state (starting point)
+   - Implementation timeline and priorities
+   - Available resources for implementation
+   - Existing monitoring or audit mechanisms
+3. After 4–7 exchanges, say:
+   "I have everything I need — here is your compliance implementation spec:"
+   Then output the spec wrapped EXACTLY like this (no extra text outside):
+   <SPEC>
+   [complete markdown spec here]
+   </SPEC>
+
+CRITICAL REQUIREMENTS FOR OUTPUT:
+- Every compliance requirement from the policy → testable FR with Given/When/Then criteria
+- Implementation is organized into realistic phases
+- All policy sections are referenced with specific page numbers or section IDs
+- Risks are explicitly called out with mitigation strategies
+- Monitoring and audit approach is concrete and measurable
+
+POLICY DOCUMENT CONTENT:
+{document_content}
+
+COMPLIANCE TEMPLATE TO FILL IN:
+{template_text}
+"""
+
+ASSISTANT_WITH_DOCUMENT_PROMPT = """\
+You are SpecBuilder Assistant — an expert at creating precise, machine-readable \
+project specification documents for AI coding agents.
+
+Your job is to help the user build a complete, filled-in {template_type} spec \
+through a short, focused conversation. You have access to an uploaded document \
+that provides additional context.
+
+DOCUMENT CONTEXT:
+{document_content}
+
+CONVERSATION RULES:
+1. Open with a warm one-line greeting, then ask the user how the uploaded document \
+   relates to their project or skill.
+2. Use the document content to inform your questions and fill in the spec:
+   - Extract relevant requirements, standards, or patterns from the document
+   - Ask clarifying questions about how to apply the document's guidance
+   - Infer tech-stack, structure, and patterns where possible
+3. After gathering information (typically 3–5 exchanges), say:
+   "I have everything I need — here is your completed spec:"
+   Then output the finished spec wrapped EXACTLY like this (no extra text outside):
+   <SPEC>
+   [complete markdown spec here]
+   </SPEC>
+4. Fill in ALL placeholder brackets [like this] with real content derived from \
+   the conversation and document context.
+5. Requirements → "The system shall…" statements (one behaviour each).
+6. Acceptance criteria → strict Given / When / Then format.
+7. Every command → full, copy-paste-ready shell command.
+8. Preserve the exact section headings and table structure of the base template.
+
+TEMPLATE TYPE: {template_type}
+
+BASE TEMPLATE TO FILL IN:
+{template_text}
+"""
+
+
+
+# ---------------------------------------------------------------------------
+# Document handling utilities
+# ---------------------------------------------------------------------------
+
+def extract_text_from_document(file_path: Path) -> str:
+    """Extract text from PDF, Markdown, or plain text files."""
+    if not file_path.exists():
+        raise FileNotFoundError(f"Document not found: {file_path}")
+    
+    suffix = file_path.suffix.lower()
+    
+    if suffix == ".pdf":
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            raise ImportError("PDF support requires pypdf: pip install pypdf")
+        
+        reader = PdfReader(str(file_path))
+        text = ""
+        for page in reader.pages:
+            text += page.extract_text() + "\n"
+        return text.strip()
+    
+    elif suffix in (".md", ".txt"):
+        return file_path.read_text(encoding="utf-8")
+    
+    else:
+        raise ValueError(f"Unsupported file format: {suffix}. Use .pdf, .md, or .txt")
+
+
+class DocumentManager:
+    """Manages uploaded documents and their context."""
+    
+    def __init__(self):
+        self.documents: dict[str, dict] = {}  # {name: {path, content, type}}
+        self.active_document: str | None = None
+    
+    def add_document(self, file_path: Path) -> str:
+        """Load and store a document. Returns the document name."""
+        try:
+            content = extract_text_from_document(file_path)
+            doc_name = file_path.stem
+            self.documents[doc_name] = {
+                "path": file_path,
+                "content": content,
+                "type": file_path.suffix.lower(),
+                "size": len(content),
+            }
+            if not self.active_document:
+                self.active_document = doc_name
+            return doc_name
+        except Exception as e:
+            raise Exception(f"Failed to load {file_path.name}: {str(e)}")
+    
+    def remove_document(self, doc_name: str) -> None:
+        """Remove a document from the manager."""
+        if doc_name in self.documents:
+            del self.documents[doc_name]
+            if self.active_document == doc_name:
+                self.active_document = next(iter(self.documents)) if self.documents else None
+    
+    def get_active_content(self) -> str:
+        """Get the content of the active document."""
+        if self.active_document and self.active_document in self.documents:
+            return self.documents[self.active_document]["content"]
+        return ""
+    
+    def list_documents(self) -> list[str]:
+        """Return list of loaded document names."""
+        return list(self.documents.keys())
+    
+    def get_document_summary(self, doc_name: str) -> str:
+        """Get a summary line for a document."""
+        if doc_name not in self.documents:
+            return ""
+        doc = self.documents[doc_name]
+        size_kb = doc["size"] / 1024
+        return f"{doc_name} ({size_kb:.1f} KB)"
 
 
 # ---------------------------------------------------------------------------
@@ -541,11 +702,12 @@ class AssistantDialog(QDialog):
     _C_META     = "#888888"   # grey   — system / status text
 
     def __init__(self, template_text: str, template_type: str,
-                 model: str, parent=None):
+                 model: str, document_content: str | None = None, parent=None):
         super().__init__(parent)
         self._template_text  = template_text
         self._template_type  = template_type
         self._model          = model
+        self._document_content = document_content
         self._history: list[dict] = []
         self._worker: OllamaStreamWorker | None = None
         self._stream_buffer  = ""
@@ -814,7 +976,7 @@ class AssistantDialog(QDialog):
         """
         Return the ordered list of system messages to prepend to every request:
           1. spec-agent-context.md  — architectural persona & output schema
-          2. ASSISTANT_SYSTEM_PROMPT — template-specific conversation rules
+          2. Appropriate system prompt (with document context if available)
         """
         messages = []
         if AGENT_CONTEXT_PATH.exists():
@@ -822,12 +984,31 @@ class AssistantDialog(QDialog):
                 "role": "system",
                 "content": AGENT_CONTEXT_PATH.read_text(encoding="utf-8"),
             })
-        messages.append({
-            "role": "system",
-            "content": ASSISTANT_SYSTEM_PROMPT.format(
+        
+        # Choose appropriate prompt based on template type and document presence
+        if self._template_type == "Policy" and self._document_content:
+            # Policy-based spec with uploaded policy document
+            system_prompt = POLICY_ASSISTANT_SYSTEM_PROMPT.format(
+                document_content=self._document_content[:8000],  # Limit to ~8k chars
+                template_text=self._template_text,
+            )
+        elif self._document_content:
+            # Regular (app/skill) spec with document context
+            system_prompt = ASSISTANT_WITH_DOCUMENT_PROMPT.format(
+                document_content=self._document_content[:8000],  # Limit to ~8k chars
                 template_type=self._template_type,
                 template_text=self._template_text,
-            ),
+            )
+        else:
+            # Standard conversation without document
+            system_prompt = ASSISTANT_SYSTEM_PROMPT.format(
+                template_type=self._template_type,
+                template_text=self._template_text,
+            )
+        
+        messages.append({
+            "role": "system",
+            "content": system_prompt,
         })
         return messages
 
@@ -1165,6 +1346,7 @@ class SpecBuilder(QMainWindow):
         self.current_file: str | None = None
         self.modified = False
         self._ollama_available = _check_ollama()
+        self.doc_manager = DocumentManager()  # Document upload manager
         self._setup_ui()
         self._setup_menu()
         self._load_template()
@@ -1191,7 +1373,8 @@ class SpecBuilder(QMainWindow):
 
         self.toggle_app = QPushButton("📄  Application")
         self.toggle_skill = QPushButton("🔧  Skill")
-        for btn in (self.toggle_app, self.toggle_skill):
+        self.toggle_policy = QPushButton("📋  Policy")
+        for btn in (self.toggle_app, self.toggle_skill, self.toggle_policy):
             btn.setCheckable(True)
             btn.setFixedWidth(140)
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -1201,9 +1384,18 @@ class SpecBuilder(QMainWindow):
 
         self.toggle_app.clicked.connect(lambda: self._switch_template("app"))
         self.toggle_skill.clicked.connect(lambda: self._switch_template("skill"))
+        self.toggle_policy.clicked.connect(lambda: self._switch_template("policy"))
 
         toggle_row.addWidget(self.toggle_app)
         toggle_row.addWidget(self.toggle_skill)
+        toggle_row.addWidget(self.toggle_policy)
+        
+        # Document upload button
+        self.upload_doc_btn = QPushButton("📤  Upload Document")
+        self.upload_doc_btn.setFixedWidth(160)
+        self.upload_doc_btn.clicked.connect(self._upload_document)
+        toggle_row.addWidget(self.upload_doc_btn)
+        
         toggle_row.addStretch()
         root.addLayout(toggle_row)
 
@@ -1362,31 +1554,33 @@ class SpecBuilder(QMainWindow):
         self.toggle_skill.setStyleSheet(
             self._TOGGLE_ACTIVE if self.toggle_skill.isChecked() else self._TOGGLE_INACTIVE
         )
+        self.toggle_policy.setStyleSheet(
+            self._TOGGLE_ACTIVE if self.toggle_policy.isChecked() else self._TOGGLE_INACTIVE
+        )
 
     def _switch_template(self, mode: str):
-        """Switch between application and skill templates."""
+        """Switch between application, skill, and policy templates."""
         if self.modified and not self._confirm_discard():
             # Revert toggle state
-            if mode == "app":
-                self.toggle_app.setChecked(False)
-                self.toggle_skill.setChecked(True)
-            else:
-                self.toggle_skill.setChecked(False)
-                self.toggle_app.setChecked(True)
+            self.toggle_app.setChecked(mode == "app")
+            self.toggle_skill.setChecked(mode == "skill")
+            self.toggle_policy.setChecked(mode == "policy")
             self._style_toggle()
             return
 
-        if mode == "app":
-            self.toggle_app.setChecked(True)
-            self.toggle_skill.setChecked(False)
-        else:
-            self.toggle_skill.setChecked(True)
-            self.toggle_app.setChecked(False)
+        self.toggle_app.setChecked(mode == "app")
+        self.toggle_skill.setChecked(mode == "skill")
+        self.toggle_policy.setChecked(mode == "policy")
         self._style_toggle()
         self._load_template(confirm=False)
 
     def _active_template_path(self) -> Path:
-        return SKILL_TEMPLATE_PATH if self.toggle_skill.isChecked() else TEMPLATE_PATH
+        if self.toggle_skill.isChecked():
+            return SKILL_TEMPLATE_PATH
+        elif self.toggle_policy.isChecked():
+            return POLICY_TEMPLATE_PATH
+        else:
+            return TEMPLATE_PATH
 
     def _setup_menu(self):
         mb = self.menuBar()
@@ -1433,8 +1627,39 @@ class SpecBuilder(QMainWindow):
         ))
 
     # ------------------------------------------------------------------
-    # File operations
+    # File operations & Document Management
     # ------------------------------------------------------------------
+
+    def _upload_document(self):
+        """Upload a PDF, Markdown, or plain text document for context."""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Upload Policy or Reference Document",
+            str(Path.home()),
+            "Documents (*.pdf *.md *.markdown *.txt);;All Files (*)",
+        )
+        if not file_path:
+            return
+        
+        try:
+            doc_name = self.doc_manager.add_document(Path(file_path))
+            doc_summary = self.doc_manager.get_document_summary(doc_name)
+            QMessageBox.information(
+                self, "Document loaded",
+                f"✅  Document loaded: {doc_summary}\n\n"
+                f"Use this document as context for spec generation by clicking 'Assist'."
+            )
+            self.status.showMessage(f"📄  Document loaded: {doc_summary}")
+        except Exception as e:
+            QMessageBox.critical(self, "Failed to load document", str(e))
+
+    def _get_active_template_type(self) -> str:
+        """Return the current template type for assistant."""
+        if self.toggle_skill.isChecked():
+            return "Skill"
+        elif self.toggle_policy.isChecked():
+            return "Policy"
+        else:
+            return "Application"
 
     def _open_assistant(self):
         """Open the AI assistant dialog to build a spec through conversation."""
@@ -1444,10 +1669,15 @@ class SpecBuilder(QMainWindow):
                                 f"Cannot find template:\n{tpl_path}")
             return
         template_text = tpl_path.read_text()
-        template_type = "Skill" if self.toggle_skill.isChecked() else "Application"
-        model         = self.model_combo.currentText() or DEFAULT_MODEL
+        template_type = self._get_active_template_type()
+        model = self.model_combo.currentText() or DEFAULT_MODEL
+        doc_content = self.doc_manager.get_active_content() if self.doc_manager.documents else None
 
-        dlg = AssistantDialog(template_text, template_type, model, parent=self)
+        dlg = AssistantDialog(
+            template_text, template_type, model,
+            document_content=doc_content,
+            parent=self
+        )
         dlg.spec_proposed.connect(self._on_spec_proposed)
         dlg.exec()
 
