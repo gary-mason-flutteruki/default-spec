@@ -21,6 +21,11 @@ struct ContentView: View {
     @State private var showDiffBanner = false
     @State private var statusText     = "Ready"
     @State private var pendingSwitch  : TemplateType?
+    
+    // Document upload
+    @State private var uploadedDocumentContent = ""
+    @State private var uploadedDocumentName = ""
+    @State private var showDocumentPicker = false
 
     // Confirmation dialogs
     @State private var showDiscardAlert   = false
@@ -44,6 +49,11 @@ struct ContentView: View {
         .onAppear { onLaunch() }
         .sheet(isPresented: $showAssistant) { assistantSheet }
         .sheet(isPresented: $showImprove)   { improveSheet }
+        .fileImporter(
+            isPresented: $showDocumentPicker,
+            allowedContentTypes: [.plainText, .text, .pdf],
+            onCompletion: handleDocumentUpload
+        )
         .alert("Unsaved Changes", isPresented: $showDiscardAlert) {
             Button("Discard", role: .destructive) { discardAction?() }
             Button("Cancel",  role: .cancel) {}
@@ -60,12 +70,19 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 Text("Template:").foregroundStyle(.secondary)
                 ForEach(TemplateType.allCases) { type in
-                    Button(type == .application ? "📄  Application" : "🔧  Skill") {
+                    let label = type == .application ? "📄  Application" : type == .skill ? "🔧  Skill" : "📋  Policy"
+                    Button(label) {
                         switchTemplate(to: type)
                     }
                     .buttonStyle(ToggleButtonStyle(isActive: templateType == type))
                 }
                 Spacer()
+                
+                // Document upload button
+                Button("📤  Upload Document") {
+                    showDocumentPicker = true
+                }
+                .frame(width: 160)
             }
 
             // Output path row
@@ -187,17 +204,19 @@ struct ContentView: View {
         return AssistantView(
             templateText: tplText,
             templateType: templateType,
-            model: selectedModel
-        ) { spec in
-            guardDiscard {
-                documentText  = spec
-                currentFile   = nil
-                outputPath    = ""
-                isModified    = true
-                updateTitle()
-                statusText    = "✅ Spec loaded from Assistant — review, edit, then save."
-            }
-        }
+            model: selectedModel,
+            onTransfer: { spec in
+                guardDiscard {
+                    documentText  = spec
+                    currentFile   = nil
+                    outputPath    = ""
+                    isModified    = true
+                    updateTitle()
+                    statusText    = "✅ Spec loaded from Assistant — review, edit, then save."
+                }
+            },
+            documentContent: uploadedDocumentContent
+        )
     }
 
     private var improveSheet: some View {
@@ -372,6 +391,29 @@ struct ContentView: View {
             showDiscardAlert = true
         } else {
             action()
+        }
+    }
+
+    private func handleDocumentUpload(result: Result<URL, Error>) {
+        switch result {
+        case .success(let url):
+            guard url.startAccessingSecurityScopedResource() else {
+                statusText = "❌ Cannot access file"
+                return
+            }
+            defer { url.stopAccessingSecurityScopedResource() }
+            
+            if let content = extractTextFromDocument(url: url) {
+                uploadedDocumentName = url.deletingPathExtension().lastPathComponent
+                uploadedDocumentContent = content
+                let sizeKB = Double(content.count) / 1024.0
+                statusText = "✅ Document loaded: \(uploadedDocumentName) (\(String(format: "%.1f", sizeKB)) KB)"
+            } else {
+                statusText = "❌ Failed to read document (MD/TXT only)"
+            }
+            
+        case .failure(let error):
+            statusText = "❌ Error: \(error.localizedDescription)"
         }
     }
 

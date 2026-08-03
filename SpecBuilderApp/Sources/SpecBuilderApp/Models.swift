@@ -39,12 +39,14 @@ func resolveTemplatePath(_ filename: String) -> URL {
 enum TemplateType: String, CaseIterable, Identifiable {
     case application = "Application"
     case skill       = "Skill"
+    case policy      = "Policy"
     var id: String { rawValue }
 
     var filename: String {
         switch self {
         case .application: return "project-spec-template.md"
         case .skill:       return "skill-spec-template.md"
+        case .policy:      return "policy-spec-template.md"
         }
     }
 }
@@ -85,4 +87,58 @@ struct OllamaTagsResponse: Decodable {
         let name: String
     }
     let models: [ModelEntry]
+}
+
+// MARK: - Document Management
+
+class DocumentManager: ObservableObject {
+    @Published var documents: [String: DocumentInfo] = [:]
+    @Published var activeDocument: String?
+    
+    struct DocumentInfo {
+        let content: String
+        let size: Int
+    }
+    
+    func addDocument(content: String, name: String) {
+        documents[name] = DocumentInfo(content: content, size: content.count)
+        if activeDocument == nil {
+            activeDocument = name
+        }
+    }
+    
+    func removeDocument(_ name: String) {
+        documents.removeValue(forKey: name)
+        if activeDocument == name {
+            activeDocument = documents.keys.first
+        }
+    }
+    
+    func getActiveContent() -> String {
+        guard let active = activeDocument,
+              let doc = documents[active] else { return "" }
+        return doc.content
+    }
+    
+    func getSummary(_ name: String) -> String {
+        guard let doc = documents[name] else { return "" }
+        let sizeKB = Double(doc.size) / 1024.0
+        return "\(name) (\(String(format: "%.1f", sizeKB)) KB)"
+    }
+}
+
+// Extract text from PDF or markdown
+func extractTextFromDocument(url: URL) -> String? {
+    let fileExtension = url.pathExtension.lowercased()
+    
+    switch fileExtension {
+    case "pdf":
+        // For now, return nil - PDF support would require additional libraries
+        // In production, use PDFKit or similar
+        return nil
+    case "md", "markdown", "txt":
+        return try? String(contentsOf: url, encoding: .utf8)
+    default:
+        return nil
+    }
 }
