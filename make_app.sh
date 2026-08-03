@@ -33,7 +33,14 @@ cp "$SCRIPT_DIR/SpecBuilderApp/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 # Templates and agent context — bundled so the app is self-contained
 cp "$SCRIPT_DIR/project-spec-template.md"  "$APP_BUNDLE/Contents/Resources/"
 cp "$SCRIPT_DIR/skill-spec-template.md"    "$APP_BUNDLE/Contents/Resources/"
+cp "$SCRIPT_DIR/policy-spec-template.md"   "$APP_BUNDLE/Contents/Resources/"
 cp "$SCRIPT_DIR/spec-agent-context.md"     "$APP_BUNDLE/Contents/Resources/"
+
+# Documentation
+cp "$SCRIPT_DIR/QUICK_START_DOCUMENT_UPLOAD.md"  "$APP_BUNDLE/Contents/Resources/"
+cp "$SCRIPT_DIR/DOCUMENT_UPLOAD_FEATURE.md"      "$APP_BUNDLE/Contents/Resources/"
+cp "$SCRIPT_DIR/IMPLEMENTATION_SUMMARY.md"       "$APP_BUNDLE/Contents/Resources/"
+cp "$SCRIPT_DIR/CHANGELOG_DOCUMENT_UPLOAD.md"    "$APP_BUNDLE/Contents/Resources/"
 
 echo "✅  Bundle created: $APP_BUNDLE"
 
